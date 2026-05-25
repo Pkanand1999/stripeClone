@@ -1,0 +1,679 @@
+===============================================================================
+                    auth_service — FRONTEND INTEGRATION GUIDE
+===============================================================================
+
+Service base URL (dev):  http://localhost:3001
+Content-Type:            application/json  (all request + response bodies)
+Auth:                    Bearer <accessToken>  on protected routes
+
+-------------------------------------------------------------------------------
+0. GLOBAL CONVENTIONS  (read this first)
+-------------------------------------------------------------------------------
+
+HEADERS the frontend SHOULD send:
+   Authorization:          Bearer <accessToken>      (protected routes only)
+   X-Device-Fingerprint:   <FingerprintJS hash>      (on /auth/login and /auth/mfa/verify)
+   X-Request-Id:           <uuid v4>                 (optional; echoed back in response)
+   Content-Type:           application/json
+
+COOKIES set by the server:
+   td=<opaque>             HttpOnly, Secure, SameSite=Strict, 30 days
+                           "trusted device" cookie. Browser sends it back
+                           automatically. With fetch() you MUST set
+                              credentials: 'include'
+                           or the cookie will be dropped.
+
+STANDARD ERROR RESPONSE SHAPE  (every 4xx / 5xx looks like this):
+{
+  "error": {
+    "code":    "AUTH_INVALID_CREDENTIALS",   // stable machine code — switch on this
+    "message": "Invalid email or password",  // human; don't parse
+    "context": { ... }                       // optional extra info
+  },
+  "requestId": "5d3f2c8e-...."
+}
+
+When status = 429 the response ALSO carries a Retry-After header
+(seconds). Honor it before retrying.
+
+ERROR CODES the frontend cares about:
+
+   VALIDATION_FAILED              400  bad request body (show field errors)
+   AUTH_INVALID_CREDENTIALS       401  wrong email/password
+   AUTH_ACCOUNT_SUSPENDED         401  ops disabled the account
+   AUTH_ACCOUNT_LOCKED            423  too many failed attempts; context.lockedUntil
+   AUTH_EMAIL_TAKEN               409  on /auth/register
+   AUTH_PASSWORD_TOO_WEAK         400  on /auth/register or /auth/password
+   AUTH_PASSWORD_REUSED           409  on /auth/password — must pick new one
+   AUTH_TOKEN_INVALID             401  bad / malformed / wrong-purpose token
+   AUTH_TOKEN_EXPIRED             401  access token expired → refresh
+   AUTH_TOKEN_REVOKED             401  session was killed → force re-login
+   AUTH_SESSION_COMPROMISED       401  refresh-token reuse detected → wipe + re-login
+   MFA_REQUIRED                   401  call /auth/mfa/verify next
+   MFA_INVALID_CODE               401  wrong TOTP / recovery code
+   MFA_CHALLENGE_EXPIRED          401  challenge JWT timed out → restart login
+   MFA_TOO_MANY_ATTEMPTS          429  too many wrong codes for this challenge
+   MFA_ALREADY_ENABLED            409  can't enroll twice
+   MFA_NOT_ENABLED                409  trying to disable / step-up without MFA
+   MFA_RECOVERY_CODE_INVALID      401  recovery code unknown or already used
+   STEP_UP_REQUIRED               403  call /auth/step-up before this op
+   STEP_UP_EXPIRED                403  HIGH window passed → step-up again
+   RATE_LIMITED                   429  honor Retry-After header
+   NOT_FOUND                      404
+   INTERNAL_ERROR                 500
+
+
+===============================================================================
+1. REGISTRATION
+===============================================================================
+
+POST /auth/register                        (PUBLIC — no token)
+
+Use when:  user fills the "Sign up" form.
+Rate limit: 10 per hour per IP.
+
+REQUEST BODY:
+{
+  "email":    "alice@example.com",
+  "password": "correct horse battery staple"     // 12-256 chars
+}
+
+SUCCESS  201 Created
+{
+  "userId": "8c2e9b9b-7d4f-4e2b-9a2f-1d3c8b1c4a2e"
+}
+
+ERRORS:
+   400  VALIDATION_FAILED      malformed email / password too short
+   409  AUTH_EMAIL_TAKEN       email already registered
+   400  AUTH_PASSWORD_TOO_WEAK doesn't meet strength policy
+   429  RATE_LIMITED           >10 registrations from this IP/hour
+
+FRONTEND NOTES:
+   - After 201, send the user to the LOGIN screen, OR auto-log-them-in
+     by calling /auth/login next.
+   - Don't store anything from the response — userId is informational here.
+
+
+===============================================================================
+2. LOGIN  (password step)
+===============================================================================
+
+POST /auth/login                            (PUBLIC — no token)
+
+Use when:  user submits email + password.
+Rate limit: 20 per IP / 15 min  AND  5 per email / 15 min  (both must pass).
+
+REQUEST BODY:
+{
+  "email":    "alice@example.com",
+  "password": "correct horse battery staple"
+}
+
+REQUEST HEADERS:
+   X-Device-Fingerprint:  <fp-hash>     (optional but recommended)
+
+REQUEST COOKIES:
+   td=<opaque>                           (sent automatically if previously trusted)
+
+
+SUCCESS  200 OK  — TWO POSSIBLE SHAPES, switch on `mfaRequired`:
+
+  Shape A — MFA not needed (user has no MFA, OR trusted device cookie hit):
+  {
+    "mfaRequired":      false,
+    "accessToken":      "eyJhbGciOi...",      // 10 min JWT
+    "refreshToken":     "opaque-256-bit-...", // 14 days, opaque
+    "expiresIn":        600,                  // access TTL seconds
+    "refreshExpiresIn": 1209600,              // refresh TTL seconds
+    "sessionId":        "f4a3..."
+  }
+
+  Shape B — MFA required:
+  {
+    "mfaRequired":     true,
+    "challengeToken":  "eyJhbGciOi...",       // 3 min JWT — pass to /auth/mfa/verify
+    "factors": [
+      { "id": "...", "type": "TOTP",    "label": "Authenticator app" }
+    ],
+    "expiresIn":       180
+  }
+
+ERRORS:
+   400  VALIDATION_FAILED         missing email / password
+   401  AUTH_INVALID_CREDENTIALS  wrong email or wrong password (same code on purpose)
+   401  AUTH_ACCOUNT_SUSPENDED    ops disabled the account
+   423  AUTH_ACCOUNT_LOCKED       too many failed attempts
+                                  context: { lockedUntil: "2026-05-25T11:30:00Z" }
+   429  RATE_LIMITED              honor Retry-After
+
+FRONTEND FLOW:
+   1) POST /auth/login
+   2) If mfaRequired === true:
+        store challengeToken in memory (NOT localStorage),
+        show OTP screen → POST /auth/mfa/verify
+   3) Else:
+        store tokens, redirect to dashboard.
+
+
+===============================================================================
+3. LOGIN  (MFA verify step)
+===============================================================================
+
+POST /auth/mfa/verify                       (PUBLIC — only the challengeToken)
+
+Use when:  /auth/login returned mfaRequired:true.
+Rate limit: 30 per IP / 10 min   (challenge JWT itself enforces 5 wrong codes max)
+
+REQUEST BODY:
+{
+  "challengeToken": "eyJhbGciOi...",        // from /auth/login response
+  "factor":         "TOTP",                 // or "RECOVERY"
+  "code":           "123456",               // 6-digit TOTP   or  "abcd-1234" recovery code
+  "trustDevice":    true                    // optional — if true, server returns
+                                            //            a 30-day "td" cookie
+}
+
+REQUEST HEADERS:
+   X-Device-Fingerprint:  <fp-hash>         (REQUIRED if trustDevice:true)
+
+SUCCESS  200 OK
+{
+  "accessToken":      "eyJhbGciOi...",      // 10 min
+  "refreshToken":     "opaque-...",         // 14 days
+  "expiresIn":        600,
+  "refreshExpiresIn": 1209600,
+  "sessionId":        "f4a3..."
+}
+(If trustDevice:true was sent, response ALSO carries a Set-Cookie: td=...)
+
+ERRORS:
+   400  VALIDATION_FAILED
+   401  AUTH_TOKEN_INVALID          challengeToken malformed / wrong purpose
+   401  MFA_CHALLENGE_EXPIRED       3-min window passed → restart at /auth/login
+   401  MFA_INVALID_CODE            wrong TOTP / recovery code
+   401  MFA_RECOVERY_CODE_INVALID   recovery code already consumed
+   429  MFA_TOO_MANY_ATTEMPTS       5+ wrong codes for THIS challenge → restart login
+   429  RATE_LIMITED
+
+FRONTEND FLOW:
+   - Show two tabs: "Authenticator code" (TOTP) and "Use a recovery code"
+   - "Trust this device for 30 days" → checkbox sets trustDevice:true
+   - After success, store tokens like a normal login.
+
+
+===============================================================================
+4. REFRESH ACCESS TOKEN
+===============================================================================
+
+POST /auth/refresh                          (PUBLIC — refreshToken in body)
+
+Use when:  access token has expired (or proactively, ~1 min before exp).
+Rate limit: 120 per IP / 15 min.
+
+REQUEST BODY:
+{
+  "refreshToken": "opaque-256-bit-..."
+}
+
+SUCCESS  200 OK
+{
+  "accessToken":      "eyJhbGciOi...",      // NEW access token
+  "refreshToken":     "opaque-...",         // NEW refresh token (OLD IS NOW DEAD)
+  "expiresIn":        600,
+  "refreshExpiresIn": 1209600,
+  "sessionId":        "f4a3..."
+}
+
+ERRORS:
+   401  AUTH_TOKEN_INVALID          unknown refresh token
+   401  AUTH_TOKEN_EXPIRED          14-day TTL passed
+   401  AUTH_TOKEN_REVOKED          session was logged out elsewhere
+   401  AUTH_SESSION_COMPROMISED    REUSE DETECTED — the entire family is
+                                    revoked. Wipe all stored tokens, send
+                                    the user to /login.
+
+CRITICAL FRONTEND RULES:
+   - Refresh tokens ROTATE. Always REPLACE the stored refreshToken with the
+     new one in the response. If you keep using the old one you'll trip
+     reuse detection and lose the session.
+   - Run the refresh through a SINGLE in-flight promise queue. If 5 parallel
+     API calls all 401 at once, do ONE refresh and have the rest await it.
+     Otherwise you'll race and one of them will use the now-rotated token.
+   - On AUTH_SESSION_COMPROMISED: clear local storage, hard-redirect to /login.
+
+
+===============================================================================
+5. LOGOUT
+===============================================================================
+
+POST /auth/logout                           (Authenticated — Bearer)
+POST /auth/logout-all                       (Authenticated + MFA-verified)
+
+/auth/logout       — kills THIS session only.
+/auth/logout-all   — kills every session for this user EXCEPT this one.
+
+REQUEST BODY: none.
+
+SUCCESS  204 No Content     (empty body)
+
+ERRORS:
+   401  AUTH_TOKEN_INVALID / AUTH_TOKEN_EXPIRED / AUTH_TOKEN_REVOKED
+   401  MFA_REQUIRED          (logout-all only — current session isn't MFA-verified)
+
+FRONTEND NOTES:
+   - After 204, wipe accessToken + refreshToken from your store, then redirect.
+   - For logout-all, show a confirmation modal first ("Log out of N other devices?").
+
+
+===============================================================================
+6. CHANGE PASSWORD
+===============================================================================
+
+POST /auth/password                         (Auth + MFA-verified + STEP-UP required)
+
+Use when:  user changes their password from account settings.
+
+PRE-REQUISITES (see "Step-up flow" below):
+   - User must be logged in with a non-expired access token.
+   - That token's auth_level must be HIGH (via /auth/step-up).
+   - If you call this with a LOW token you'll get STEP_UP_REQUIRED.
+
+REQUEST BODY:
+{
+  "currentPassword": "old-password-here",
+  "newPassword":     "new-strong-password"    // 12-256 chars
+}
+
+SUCCESS  204 No Content
+
+ERRORS:
+   400  VALIDATION_FAILED
+   401  AUTH_INVALID_CREDENTIALS    wrong currentPassword
+   400  AUTH_PASSWORD_TOO_WEAK
+   409  AUTH_PASSWORD_REUSED        new password matches a recent one
+   403  STEP_UP_REQUIRED            session is LOW — call /auth/step-up first
+   403  STEP_UP_EXPIRED             HIGH window timed out — step-up again
+
+FRONTEND FLOW:
+   1) User clicks "Change password" → check if accessToken claim
+      `auth_level === "HIGH"`. If not, show the step-up modal.
+   2) After successful step-up REPLACE the access token with the new one
+      that came back (it now has auth_level=HIGH for 5 minutes).
+   3) Submit form → POST /auth/password.
+   4) On 403 STEP_UP_REQUIRED at submit time, kick back to step-up modal.
+
+
+===============================================================================
+7. MFA — ENROLL TOTP  (two-step)
+===============================================================================
+
+STEP 1:
+POST /mfa/totp/enroll                       (Authenticated)
+
+REQUEST BODY: none.
+
+SUCCESS  200 OK
+{
+  "factorId":        "uuid",
+  "otpauthUri":      "otpauth://totp/StripeClone:alice@...?secret=...",
+  "qrPngDataUrl":    "data:image/png;base64,iVBOR...",   // drop into <img src=...>
+  "manualEntryKey":  "JBSWY3DPEHPK3PXP"                   // base32; user types if QR fails
+}
+
+STEP 2:
+POST /mfa/totp/enroll/verify                (Authenticated)
+
+REQUEST BODY:
+{
+  "code": "123456"                          // 6 digits ONLY — recovery codes not accepted here
+}
+
+SUCCESS  200 OK
+{
+  "recoveryCodes": [
+    "abcd-1234", "efgh-5678", ...           // exactly 10 codes
+  ]
+}
+
+IMPORTANT FRONTEND BEHAVIOR:
+   - Show recoveryCodes ONCE. Force the user to confirm "I have saved these".
+     Offer a "Download .txt" button. The server does not re-issue them — only
+     /mfa/recovery-codes/regenerate can mint new ones.
+   - Never log or telemetry-track the actual codes.
+
+ERRORS:
+   400  VALIDATION_FAILED
+   401  MFA_INVALID_CODE
+   409  MFA_ALREADY_ENABLED         user already has an active TOTP factor
+
+
+===============================================================================
+8. MFA — DISABLE
+===============================================================================
+
+DELETE /mfa                                 (Auth + MFA-verified + STEP-UP required)
+
+REQUEST BODY: none.
+
+SUCCESS  204 No Content
+
+ERRORS:
+   403  STEP_UP_REQUIRED / STEP_UP_EXPIRED
+   409  MFA_NOT_ENABLED
+
+FRONTEND FLOW:
+   1) Confirmation modal ("This will reduce account security. Continue?")
+   2) Run the step-up flow (section 10).
+   3) DELETE /mfa.
+
+
+===============================================================================
+9. MFA — REGENERATE RECOVERY CODES
+===============================================================================
+
+POST /mfa/recovery-codes/regenerate         (Auth + MFA-verified + STEP-UP required)
+
+REQUEST BODY: none.
+
+SUCCESS  200 OK
+{
+  "recoveryCodes": ["abcd-1234", ... 10 codes]
+}
+The user's OLD recovery codes are now INVALID.
+
+ERRORS:
+   403  STEP_UP_REQUIRED / STEP_UP_EXPIRED
+   409  MFA_NOT_ENABLED
+
+FRONTEND NOTE:
+   - Same one-time-display rule as enrollment (section 7).
+
+
+===============================================================================
+10. STEP-UP  (raise session to HIGH for sensitive ops)
+===============================================================================
+
+POST /auth/step-up                          (Auth + MFA-verified)
+
+Use when:  about to call a HIGH-auth endpoint (password change, MFA disable,
+            recovery-code regenerate) and current token is LOW.
+Rate limit: 5 per user / 10 min (configurable).
+
+REQUEST BODY:
+{
+  "factor":    "TOTP",            // or "RECOVERY"
+  "code":      "123456",
+  "stepUpFor": "PASSWORD_CHANGE"  // optional: "PASSWORD_CHANGE" | "MFA_DISABLE" | "RECOVERY_REGEN"
+}
+
+SUCCESS  200 OK
+{
+  "accessToken":    "eyJhbGciOi...",   // NEW token, auth_level=HIGH, 5-min TTL
+  "expiresIn":      300,
+  "stepUpExpiresAt": "2026-05-25T11:35:00Z"
+}
+
+ERRORS:
+   400  VALIDATION_FAILED
+   401  MFA_INVALID_CODE / MFA_RECOVERY_CODE_INVALID
+   409  MFA_NOT_ENABLED
+   429  RATE_LIMITED
+
+FRONTEND FLOW:
+   - Replace the stored accessToken with the HIGH one returned here.
+   - The OLD LOW token still works for non-sensitive endpoints until its
+     own 10-min exp. The HIGH window auto-decays after 5 min — after that,
+     sensitive endpoints will return STEP_UP_EXPIRED.
+
+
+===============================================================================
+11. ACCOUNT — LIST SESSIONS
+===============================================================================
+
+GET /account/sessions                       (Authenticated)
+
+SUCCESS  200 OK
+{
+  "sessions": [
+    {
+      "id":         "f4a3...",
+      "current":    true,                     // is this the caller?
+      "deviceId":   "uuid|null",
+      "ipCreated":  "203.0.113.4",
+      "userAgent":  "Mozilla/5.0 ...",
+      "authLevel":  "LOW",                    // "LOW" or "HIGH"
+      "createdAt":  "2026-05-24T08:21:00Z",
+      "lastSeenAt": "2026-05-25T10:55:30Z"
+    }
+  ]
+}
+
+FRONTEND NOTE:
+   - Highlight the row where current:true ("This device").
+   - "Sign out everywhere else" button → POST /auth/logout-all.
+
+
+===============================================================================
+12. ACCOUNT — MFA STATUS
+===============================================================================
+
+GET /account/mfa                            (Authenticated)
+
+SUCCESS  200 OK
+{
+  "enabled": true,
+  "factors": [
+    {
+      "id":         "uuid",
+      "type":       "TOTP",
+      "label":      "Authenticator app",
+      "isPrimary":  true,
+      "lastUsedAt": "2026-05-25T09:00:00Z",
+      "createdAt":  "2025-12-01T12:00:00Z"
+    }
+  ],
+  "recoveryCodesRemaining": 7
+}
+
+FRONTEND NOTE:
+   - If recoveryCodesRemaining <= 3, show a banner suggesting they regenerate.
+
+
+===============================================================================
+13. ACCOUNT — LIST TRUSTED DEVICES
+===============================================================================
+
+GET /account/devices                        (Authenticated)
+
+SUCCESS  200 OK
+{
+  "devices": [
+    {
+      "id":         "uuid",
+      "label":      "Chrome on macOS",
+      "ipCreated":  "203.0.113.4",
+      "trustedAt":  "2026-05-01T18:00:00Z",
+      "expiresAt":  "2026-05-31T18:00:00Z",
+      "lastSeenAt": "2026-05-25T10:55:30Z"
+    }
+  ]
+}
+
+
+===============================================================================
+14. ACCOUNT — REVOKE A TRUSTED DEVICE
+===============================================================================
+
+DELETE /account/devices/:id                 (Auth + MFA-verified)
+
+URL PARAM:    :id     the device.id from /account/devices.
+REQUEST BODY: none.
+
+SUCCESS  204 No Content
+
+ERRORS:
+   404  NOT_FOUND             id unknown OR belongs to another user (intentionally
+                              indistinguishable)
+   401  MFA_REQUIRED          current session not MFA-verified
+
+
+===============================================================================
+15. ACCOUNT — AUDIT LOG
+===============================================================================
+
+GET /account/audit                          (Authenticated)
+
+QUERY PARAMS:
+   limit       optional, server clamps to a safe max.
+
+SUCCESS  200 OK
+{
+  "events": [
+    {
+      "id":         "uuid",
+      "type":       "LOGIN_SUCCESS",          // or PASSWORD_CHANGE, MFA_ENROLLED, etc.
+      "ip":         "203.0.113.4",
+      "userAgent":  "Mozilla/5.0 ...",
+      "createdAt":  "2026-05-25T10:55:30Z",
+      "context":    { ... }                   // event-specific
+    }
+  ]
+}
+
+
+===============================================================================
+16. HEALTH
+===============================================================================
+
+GET /health/live   → 200 { "status": "ok" }            (cheap, no deps)
+GET /health/ready  → 200 or 503                        (checks MySQL + Redis)
+
+Frontend does not normally call these. They exist for k8s probes / status pages.
+
+
+===============================================================================
+17. RECOMMENDED FRONTEND FLOWS
+===============================================================================
+
+FLOW A — Sign up:
+   POST /auth/register              → 201 { userId }
+   POST /auth/login (with same creds) (optional auto-login)
+
+FLOW B — Sign in (no MFA):
+   POST /auth/login                 → 200 { mfaRequired:false, accessToken, refreshToken, ... }
+   Store tokens. Done.
+
+FLOW C — Sign in (MFA):
+   POST /auth/login                 → 200 { mfaRequired:true, challengeToken }
+   Show OTP screen.
+   POST /auth/mfa/verify            → 200 { accessToken, refreshToken, ... }
+   Store tokens.
+
+FLOW D — Routine API call (any protected endpoint):
+   1) Read accessToken from store.
+   2) fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } })
+   3) On 401 AUTH_TOKEN_EXPIRED:
+        await refresh()             // shared single-flight promise
+        retry the request once.
+   4) On 401 AUTH_SESSION_COMPROMISED / AUTH_TOKEN_REVOKED:
+        wipe tokens, redirect to /login.
+
+FLOW E — Sensitive op (change password / disable MFA / regen codes):
+   1) Try the op.
+   2) On 403 STEP_UP_REQUIRED:
+        prompt for MFA code →
+        POST /auth/step-up          → 200 { accessToken (HIGH), ... }
+        replace accessToken in store.
+        retry the original op.
+   3) On 403 STEP_UP_EXPIRED:    same as STEP_UP_REQUIRED.
+
+FLOW F — Enroll MFA:
+   POST /mfa/totp/enroll            → 200 { qrPngDataUrl, manualEntryKey }
+   Show QR, user scans in Google Authenticator / 1Password / etc.
+   POST /mfa/totp/enroll/verify     → 200 { recoveryCodes }
+   FORCE user to acknowledge codes saved.
+
+FLOW G — "Remember this device":
+   On /auth/mfa/verify send trustDevice:true.
+   Browser will store the `td` cookie automatically (HttpOnly, 30 days).
+   Next /auth/login from this same device will return mfaRequired:false.
+   IMPORTANT: ensure fetch() uses credentials: 'include' on both login and
+   verify, or the cookie will neither be stored nor sent.
+
+
+===============================================================================
+18. EXAMPLE — fetch() WRAPPER (vanilla JS)
+===============================================================================
+
+const API = 'http://localhost:3001';
+let access  = localStorage.getItem('at');
+let refresh = localStorage.getItem('rt');
+let refreshPromise = null;
+
+async function authedFetch(path, options = {}) {
+  const opts = {
+    ...options,
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+      ...(access ? { Authorization: 'Bearer ' + access } : {}),
+    },
+  };
+  let res = await fetch(API + path, opts);
+
+  if (res.status === 401) {
+    const body = await res.clone().json().catch(() => ({}));
+    const code = body && body.error && body.error.code;
+
+    if (code === 'AUTH_TOKEN_EXPIRED' && refresh) {
+      await doRefresh();
+      opts.headers.Authorization = 'Bearer ' + access;
+      res = await fetch(API + path, opts);
+    } else if (code === 'AUTH_SESSION_COMPROMISED' || code === 'AUTH_TOKEN_REVOKED') {
+      localStorage.clear();
+      window.location.href = '/login';
+    }
+  }
+  return res;
+}
+
+async function doRefresh() {
+  if (refreshPromise) return refreshPromise;     // single-flight
+  refreshPromise = (async () => {
+    const r = await fetch(API + '/auth/refresh', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: refresh }),
+    });
+    if (!r.ok) throw new Error('refresh failed');
+    const t = await r.json();
+    access  = t.accessToken;
+    refresh = t.refreshToken;                    // rotate!
+    localStorage.setItem('at', access);
+    localStorage.setItem('rt', refresh);
+  })().finally(() => { refreshPromise = null; });
+  return refreshPromise;
+}
+
+
+===============================================================================
+19. SECURITY DON'Ts FOR THE FRONTEND
+===============================================================================
+
+   * Don't store recovery codes anywhere on the client beyond the screen
+     that shows them.
+   * Don't put accessToken in URLs or query strings — header only.
+   * Don't parse `error.message` for branching — switch on `error.code`.
+   * Don't keep using a refresh token after a refresh — REPLACE it.
+   * Don't fire parallel /auth/refresh calls — single-flight only.
+   * Don't trust X-Device-Fingerprint as a security boundary; it's a
+     helper, not authentication.
+   * Don't skip credentials:'include' on the login/verify calls — the
+     trust-device cookie depends on it.
+
+===============================================================================
+End of guide.
+===============================================================================
